@@ -3,5 +3,8 @@ bin/
 obj/
 AppPackages/
 dist/
+Generated Files/
 *.user
+*.suo
 *.pfx
+/Xbox_QA_Inspector*_Fonte.zip

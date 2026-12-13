@@ -3,9 +3,15 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths-ignore:
-      - 'Xbox_QA_Inspector_v0.1_Fonte.zip'
-      - '.github/workflows/import-zip.yml'
+    paths:
+      - 'src/**'
+      - 'Assets/**'
+      - 'App.xaml*'
+      - 'Package.appxmanifest'
+      - 'XboxQA.vcxproj'
+      - 'pch.h'
+      - 'build.ps1'
+      - '.github/workflows/build-uwp.yml'
 permissions:
   contents: read
 jobs:
@@ -25,7 +31,7 @@ jobs:
             $p = Start-Process -FilePath "$installer\setup.exe" -ArgumentList @('modify','--installPath',('"' + $vs + '"'),'--add','Microsoft.VisualStudio.Workload.Universal','--add','Microsoft.VisualStudio.ComponentGroup.UWP.VC','--includeRecommended','--quiet','--norestart') -Wait -PassThru
             if ($p.ExitCode -notin @(0,3010)) { throw "VS Installer failed: $($p.ExitCode)" }
           }
-      - name: Build and sign APPX
+      - name: Build and sign package
         shell: powershell
         run: |
           .\build.ps1 -Clean
