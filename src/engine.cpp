@@ -1,0 +1,181 @@
+#define NOMINMAX
+#include <windows.h>
+#include <wrl/client.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <intrin.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <iomanip>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+#include "engine.h"
+#include "patterns.h"
+#include "stress_shader.h"
+using Microsoft::WRL::ComPtr;
+using Clock=std::chrono::steady_clock;
+using namespace std::chrono;
+extern "C" void cpu_avx(uint32_t,uint32_t,unsigned,uint32_t*);
+extern "C" void cpu_fma(unsigned,float*);
+namespace qa {
+namespace {
+constexpr uint64_t MiB=1024ull*1024ull;
+struct Cancelled{};
+struct Inconclusive:std::runtime_error{using std::runtime_error::runtime_error;};
+struct Integrity:std::runtime_error{using std::runtime_error::runtime_error;};
+struct Handle {
+    HANDLE h=INVALID_HANDLE_VALUE;
+    explicit Handle(HANDLE v=INVALID_HANDLE_VALUE):h(v){}
+    Handle(const Handle&)=delete; Handle& operator=(const Handle&)=delete;
+    ~Handle(){close();}
+    void close(){if(h!=INVALID_HANDLE_VALUE && h!=nullptr) CloseHandle(h);h=INVALID_HANDLE_VALUE;}
+    explicit operator bool() const{return h!=INVALID_HANDLE_VALUE&&h!=nullptr;}
+};
+struct Region {
+    void* p=nullptr;
+    explicit Region(size_t n):p(VirtualAlloc(nullptr,n,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)){if(!p)throw Inconclusive("Alocacao de memoria recusada pelo sistema");}
+    ~Region(){if(p)VirtualFree(p,0,MEM_RELEASE);}
+    Region(const Region&)=delete;Region& operator=(const Region&)=delete;
+    uint32_t* words(){return static_cast<uint32_t*>(p);}
+};
+std::string hex(uint64_t v){std::ostringstream o;o<<"0x"<<std::uppercase<<std::hex<<v;return o.str();}
+std::string num(double v){std::ostringstream o;o<<std::fixed<<std::setprecision(2)<<v;return o.str();}
+std::string utc(){SYSTEMTIME t{};GetSystemTime(&t);char buf[64];sprintf_s(buf,"%04u-%02u-%02uT%02u:%02u:%02uZ",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);return buf;}
+std::string utf8(const wchar_t* w){int n=WideCharToMultiByte(CP_UTF8,0,w,-1,nullptr,0,nullptr,nullptr);if(n<=0)return "?";std::string x(n,'\0');WideCharToMultiByte(CP_UTF8,0,w,-1,&x[0],n,nullptr,nullptr);x.pop_back();return x;}
+void check(State& s){if(s.stop.load())throw Cancelled{};}
+void failwin(const char* what){DWORD e=GetLastError();throw std::runtime_error(std::string(what)+" Win32="+std::to_string(e)+" ("+hex(e)+")");}
+void hr(HRESULT v,const char* what){if(FAILED(v))throw std::runtime_error(std::string(what)+" HRESULT="+hex(uint32_t(v)));}
+HANDLE file(const std::wstring& path,DWORD access,DWORD disposition,DWORD flags=0,DWORD share=0){CREATEFILE2_EXTENDED_PARAMETERS p{};p.dwSize=sizeof(p);p.dwFileAttributes=FILE_ATTRIBUTE_NORMAL;p.dwFileFlags=flags;return CreateFile2(path.c_str(),access,share,disposition,&p);}
+void exact_write(HANDLE h,const void* p,DWORD n){DWORD k=0;if(!WriteFile(h,p,n,&k,nullptr))failwin("WriteFile");if(k!=n)throw std::runtime_error("Escrita parcial: "+std::to_string(k)+"/"+std::to_string(n));}
+void exact_read(HANDLE h,void* p,DWORD n){DWORD k=0;if(!ReadFile(h,p,n,&k,nullptr))failwin("ReadFile");if(k!=n)throw std::runtime_error("Leitura parcial: "+std::to_string(k)+"/"+std::to_string(n));}
+void seek(HANDLE h,uint64_t n){LARGE_INTEGER li{};li.QuadPart=n;if(!SetFilePointerEx(h,li,nullptr,FILE_BEGIN))failwin("SetFilePointerEx");}
+void flush(HANDLE h){if(!FlushFileBuffers(h))failwin("FlushFileBuffers");}
+uint32_t seed_now(){return uint32_t(GetTickCount64()) ^ uint32_t(duration_cast<microseconds>(Clock::now().time_since_epoch()).count());}
+void report_diff(const char* kind,uint64_t byte,uint32_t exp,uint32_t got){throw Integrity(std::string(kind)+" divergencia byte="+std::to_string(byte)+" esperado="+hex(exp)+" obtido="+hex(got));}
+struct Stats {
+    std::vector<double> times;uint64_t bytes=0;
+    void add(Clock::time_point t,uint64_t n){times.push_back(duration<double,std::milli>(Clock::now()-t).count());bytes+=n;}
+    std::string summary() {if(times.empty())return "sem operacoes";double sum=std::accumulate(times.begin(),times.end(),0.0);std::sort(times.begin(),times.end());size_t p=(times.size()-1)*95/100;return "MiB="+num(double(bytes)/MiB)+" MiB/s E/S="+num((double(bytes)/MiB)/(std::max(sum,0.001)/1000))+" p95_ms="+num(times[p])+" max_ms="+num(times.back());}
+};
+bool avx2(bool& fma){int a[4];__cpuid(a,0);int max=a[0];fma=false;if(max<7)return false;__cpuid(a,1);bool hasFma=(a[2]&(1<<12))!=0;if(!(a[2]&(1<<27))||!(a[2]&(1<<28))||(_xgetbv(0)&6)!=6)return false;__cpuidex(a,7,0);bool ok=(a[1]&(1<<5))!=0;fma=ok&&hasFma;return ok;}
+void cpu(State& s,const Settings& cfg,Clock::time_point end){
+    bool fma=false;bool avx=avx2(fma);unsigned n=std::max(1u,std::min(32u,cfg.threads?cfg.threads:cfg.logical));
+    s.log("CPU START workers="+std::to_string(n)+" AVX2="+(avx?"sim":"nao")+" FMA="+(fma?"sim":"nao")+"; sem medicao direta de ocupacao fisica");
+    std::atomic<bool> abort{false};std::atomic<uint64_t> batches{0};std::mutex errorMutex;std::exception_ptr error;
+    auto work=[&](unsigned idx){try{
+        constexpr unsigned rounds=4096, cases=8;
+        uint32_t seed=0x12345678u+idx*0x9e3779b9u;
+        std::array<std::array<uint32_t,8>,cases> refs{};
+        for(unsigned k=0;k<cases;k++)for(unsigned j=0;j<8;j++)refs[k][j]=compute_ref(k*8+j,seed,rounds);
+        unsigned k=0;while(!abort&&!s.stop&&Clock::now()<end){uint32_t out[8];
+            if(avx)cpu_avx(k*8,seed,rounds,out);else for(unsigned j=0;j<8;j++){volatile uint32_t x=(k*8+j)^seed;for(unsigned r=0;r<rounds;r++)x=step32(x);out[j]=x;}
+            for(unsigned j=0;j<8;j++)if(out[j]!=refs[k][j])report_diff("CPU worker ",j*4,refs[k][j],out[j]);
+            if(fma){float floats[8];cpu_fma(rounds,floats);for(unsigned j=0;j<8;j++)if(floats[j]!=(float(j+1)+rounds*0.125f))throw Integrity("CPU FMA divergencia worker="+std::to_string(idx));}
+            ++batches;k=(k+1)%cases;
+        }
+    }catch(...){std::lock_guard<std::mutex> lk(errorMutex);if(!error)error=std::current_exception();abort=true;}};
+    std::vector<std::thread> pool;try{for(unsigned i=0;i<n;i++)pool.emplace_back(work,i);}catch(...){abort=true;for(auto& t:pool)t.join();throw;}
+    auto next=Clock::now()+seconds(5);while(!abort&&!s.stop&&Clock::now()<end){std::this_thread::sleep_for(milliseconds(100));if(Clock::now()>=next){s.log("CPU HEARTBEAT lotes_verificados="+std::to_string(batches.load()));next=Clock::now()+seconds(5);}}
+    abort=true;for(auto& t:pool)t.join();if(error)std::rethrow_exception(error);check(s);if(!batches)throw Inconclusive("CPU nao completou nenhum lote");s.log("CPU PASS lotes="+std::to_string(batches.load()));
+}
+void ram(State& s,const Settings& cfg,Clock::time_point end){
+    uint64_t free=cfg.memoryLimit>cfg.memoryUsed?cfg.memoryLimit-cfg.memoryUsed:0;
+    if(free<384*MiB)throw Inconclusive("Limite de memoria insuficiente ou indisponivel");
+    size_t bytes=size_t(std::min<uint64_t>(3072*MiB,(free-256*MiB)*7/10));bytes=bytes/(64*MiB)*(64*MiB);
+    if(bytes<64*MiB)throw Inconclusive("RAM: orcamento menor que 64 MiB");
+    s.log("RAM START alocacao="+std::to_string(bytes/MiB)+" MiB; limite do app="+std::to_string(cfg.memoryLimit/MiB)+" MiB; mapeamento fisico desconhecido");
+    Region mem(bytes);auto p=mem.words();size_t count=bytes/4;uint64_t passes=0;uint32_t seed=seed_now();
+    auto next=Clock::now()+seconds(5);
+    for(unsigned pass=0;Clock::now()<end||passes==0;pass++){
+        check(s);unsigned mode=pass%4;
+        auto pattern=[&](size_t i){switch(mode){case 0:return (i&1)?0xaaaaaaaau:0x55555555u;case 1:return (i&1)?0x55555555u:0xaaaaaaaau;case 2:return data_word(i,seed);default:return ~data_word(i,seed);}};
+        s.log("RAM escrita padrao="+std::to_string(mode));
+        for(size_t i=0;i<count;i++){p[i]=pattern(i);if((i&0xfffff)==0){check(s);if(Clock::now()>=next){s.log("RAM escrita MiB="+std::to_string(i*4/MiB));next=Clock::now()+seconds(5);}}}
+        // Whole region is populated before verification, not write/read on a small hot cache line.
+        s.log("RAM verificacao padrao="+std::to_string(mode));
+        for(size_t i=0;i<count;i++){uint32_t expected=pattern(i);uint32_t actual=static_cast<volatile uint32_t*>(mem.p)[i];if(actual!=expected)report_diff("RAM",i*4,expected,actual);if((i&0xfffff)==0){check(s);if(Clock::now()>=next){s.log("RAM leitura MiB="+std::to_string(i*4/MiB));next=Clock::now()+seconds(5);}}}
+        ++passes;s.log("RAM ciclo verificado="+std::to_string(passes));
+    }s.log("RAM PASS ciclos="+std::to_string(passes)+" MiB por ciclo="+std::to_string(bytes/MiB));
+}
+void ssd(State& s,const Settings& cfg){
+    const DWORD block=1024*1024, small=4096;const unsigned blocks=cfg.ssdMiB;uint64_t bytes=uint64_t(block)*blocks;
+    std::wstring path=s.local+L"\\qa_ssd_test.bin";uint32_t seed=seed_now();
+    s.log("SSD START arquivo proprio LocalState; bytes="+std::to_string(bytes)+" seed="+hex(seed)+"; nenhum acesso bruto");
+    // Own filename only, truncate/reuse if an interrupted run left it. Never enumerate or alter other files.
+    Region writeBuf(block),readBuf(block);
+    bool direct=true;Handle h(file(path,GENERIC_WRITE,CREATE_ALWAYS,FILE_FLAG_NO_BUFFERING|FILE_FLAG_WRITE_THROUGH));
+    if(!h){DWORD e=GetLastError();if(e!=ERROR_INVALID_PARAMETER&&e!=ERROR_NOT_SUPPORTED&&e!=ERROR_INVALID_FUNCTION)failwin("SSD abrir escrita");direct=false;h.h=file(path,GENERIC_WRITE,CREATE_ALWAYS,FILE_FLAG_WRITE_THROUGH);if(!h)failwin("SSD abrir escrita com cache");s.log("SSD INCONCLUSIVO quanto ao bypass de cache: abertura direta recusada codigo="+std::to_string(e));}
+    s.log(std::string("SSD modo escrita=")+(direct?"NO_BUFFERING + WRITE_THROUGH":"cache + WRITE_THROUGH"));
+    Stats writes;auto next=Clock::now()+seconds(5);
+    for(unsigned i=0;i<blocks;i++){check(s);fill_words(writeBuf.words(),block/4,uint64_t(i)*block/4,seed);auto t=Clock::now();exact_write(h.h,writeBuf.p,block);writes.add(t,block);if(Clock::now()>=next){s.log("SSD WRITE offset="+std::to_string(uint64_t(i+1)*block));next=Clock::now()+seconds(5);}}
+    s.log("SSD FLUSH inicio");auto ft=Clock::now();flush(h.h);s.log("SSD FLUSH ms="+num(duration<double,std::milli>(Clock::now()-ft).count())+"; "+writes.summary());h.close();
+    h.h=file(path,GENERIC_READ,OPEN_EXISTING,direct?FILE_FLAG_NO_BUFFERING:0);
+    if(!h){DWORD e=GetLastError();if(!direct||(e!=ERROR_INVALID_PARAMETER&&e!=ERROR_NOT_SUPPORTED&&e!=ERROR_INVALID_FUNCTION))failwin("SSD reabrir leitura");direct=false;h.h=file(path,GENERIC_READ,OPEN_EXISTING);if(!h)failwin("SSD reabrir com cache");s.log("SSD leitura sem cache recusada codigo="+std::to_string(e)+"; fallback com cache");}
+    LARGE_INTEGER size{};if(!GetFileSizeEx(h.h,&size))failwin("SSD tamanho");if(uint64_t(size.QuadPart)!=bytes)throw Integrity("SSD tamanho incorreto");
+    std::vector<unsigned> order(blocks);std::iota(order.begin(),order.end(),0);std::mt19937 rng(seed);
+    auto read_one=[&](uint64_t off,DWORD n,Stats& st){check(s);auto t=Clock::now();seek(h.h,off);exact_read(h.h,readBuf.p,n);st.add(t,n);fill_words(writeBuf.words(),n/4,off/4,seed);size_t bad=first_mismatch(readBuf.words(),writeBuf.words(),n/4);if(bad!=n/4)report_diff("SSD",off+bad*4,writeBuf.words()[bad],readBuf.words()[bad]);if(Clock::now()>=next){s.log("SSD READ offset="+std::to_string(off)+" bytes_verificados="+std::to_string(st.bytes));next=Clock::now()+seconds(5);}};
+    for(unsigned pass=0;pass<cfg.readPasses;pass++){if(pass==0)std::iota(order.begin(),order.end(),0);else std::shuffle(order.begin(),order.end(),rng);Stats read;s.log(std::string("SSD READ START ")+(pass==0?"sequencial":"aleatoria 1MiB")+" passagem="+std::to_string(pass+1));for(unsigned i:order)read_one(uint64_t(i)*block,block,read);s.log("SSD READ PASS "+read.summary());}
+    Stats random4k;s.log("SSD RANDOM 4KiB START 4096 operacoes QD1");std::uniform_int_distribution<uint64_t> dist(0,bytes/small-1);for(int i=0;i<4096;i++)read_one(dist(rng)*small,small,random4k);s.log("SSD RANDOM 4KiB PASS "+random4k.summary()+" IOPS="+num(4096.0*1000/std::max(0.001,std::accumulate(random4k.times.begin(),random4k.times.end(),0.0))));
+    h.close();if(!DeleteFileW(path.c_str()))s.log("SSD AVISO arquivo de teste permaneceu: "+std::to_string(GetLastError()));
+    if(!direct)throw Inconclusive("SSD dados conferem, mas leitura/escrita sem cache nao foi confirmada");s.log("SSD PASS logico: bytes conferem; sem SMART, sem setores fisicos, QD1; nao isola SSD de PCIe/RAM/SoC");
+}
+D3D12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE type){D3D12_HEAP_PROPERTIES h{};h.Type=type;h.CreationNodeMask=1;h.VisibleNodeMask=1;return h;}
+D3D12_RESOURCE_DESC buffer(uint64_t bytes,D3D12_RESOURCE_FLAGS flags){D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;d.Width=bytes;d.Height=1;d.DepthOrArraySize=1;d.MipLevels=1;d.Format=DXGI_FORMAT_UNKNOWN;d.SampleDesc.Count=1;d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;d.Flags=flags;return d;}
+D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r,D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after){D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.pResource=r;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;b.Transition.StateBefore=before;b.Transition.StateAfter=after;return b;}
+std::atomic<bool> gpuUnsafe{false};
+void gpu(State& s,Clock::time_point end){
+    if(gpuUnsafe)throw Inconclusive("Reabra o aplicativo apos timeout da GPU antes de repetir");
+    s.log("GPU START D3D12 compute; sem WARP; inicializacao");
+    ComPtr<IDXGIFactory4> factory;hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"CreateDXGIFactory1");ComPtr<IDXGIAdapter1> chosen;ComPtr<ID3D12Device> dev;
+    for(UINT i=0;;i++){ComPtr<IDXGIAdapter1> a;HRESULT e=factory->EnumAdapters1(i,&a);if(e==DXGI_ERROR_NOT_FOUND)break;hr(e,"EnumAdapters1");DXGI_ADAPTER_DESC1 desc{};hr(a->GetDesc1(&desc),"GetDesc1");if(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)continue;if(SUCCEEDED(D3D12CreateDevice(a.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&dev)))){chosen=a;s.log("GPU adaptador="+utf8(desc.Description)+" vendor="+hex(desc.VendorId));break;}}
+    if(!dev)throw Inconclusive("D3D12 hardware nao disponivel");
+    D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;ComPtr<ID3D12CommandQueue> q;hr(dev->CreateCommandQueue(&qd,IID_PPV_ARGS(&q)),"CreateCommandQueue");
+    D3D12_ROOT_PARAMETER params[2]{};params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;params[0].Descriptor.ShaderRegister=0;params[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;params[1].Constants.ShaderRegister=0;params[1].Constants.Num32BitValues=4;params[1].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rsd{};rsd.NumParameters=2;rsd.pParameters=params;ComPtr<ID3DBlob> blob,errs;hr(D3D12SerializeRootSignature(&rsd,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&errs),"SerializeRootSignature");ComPtr<ID3D12RootSignature> rs;hr(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&rs)),"CreateRootSignature");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};pd.pRootSignature=rs.Get();pd.CS={g_stress_shader,sizeof(g_stress_shader)};ComPtr<ID3D12PipelineState> ps;hr(dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&ps)),"CreateComputePipelineState");
+    constexpr unsigned count=262144,rounds=256,variants=4;constexpr uint64_t bytes=count*4ull;
+    auto hp=heap(D3D12_HEAP_TYPE_DEFAULT),rp=heap(D3D12_HEAP_TYPE_READBACK);auto bd=buffer(bytes,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),rd=buffer(bytes,D3D12_RESOURCE_FLAG_NONE);ComPtr<ID3D12Resource> out,read;
+    hr(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&out)),"GPU buffer");hr(dev->CreateCommittedResource(&rp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&read)),"GPU readback");
+    ComPtr<ID3D12CommandAllocator> ca;hr(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&ca)),"CreateCommandAllocator");ComPtr<ID3D12GraphicsCommandList> cl;hr(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,ca.Get(),ps.Get(),IID_PPV_ARGS(&cl)),"CreateCommandList");hr(cl->Close(),"Close inicial");ComPtr<ID3D12Fence> fence;hr(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"CreateFence");Handle event(CreateEventExW(nullptr,nullptr,0,EVENT_MODIFY_STATE|SYNCHRONIZE));if(!event)failwin("CreateEventEx");
+    std::array<std::vector<uint32_t>,variants> reference;std::array<uint32_t,variants> seeds{};uint32_t seed=seed_now();for(unsigned k=0;k<variants;k++){check(s);seeds[k]=mix32(seed+k);reference[k].resize(count);for(unsigned i=0;i<count;i++)reference[k][i]=compute_ref(i,seeds[k],rounds);}
+    s.log("GPU referencias CPU prontas; lanes="+std::to_string(count)+" rounds="+std::to_string(rounds));
+    uint64_t batches=0;auto next=Clock::now()+seconds(5);double sum=0;
+    while(Clock::now()<end||batches==0){check(s);unsigned k=unsigned(batches%variants);uint32_t constants[4]={seeds[k],rounds,count,0};
+        hr(ca->Reset(),"Allocator Reset");hr(cl->Reset(ca.Get(),ps.Get()),"List Reset");cl->SetComputeRootSignature(rs.Get());cl->SetComputeRootUnorderedAccessView(0,out->GetGPUVirtualAddress());cl->SetComputeRoot32BitConstants(1,4,constants,0);cl->Dispatch(count/256,1,1);
+        auto b=transition(out.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);cl->ResourceBarrier(1,&b);cl->CopyBufferRegion(read.Get(),0,out.Get(),0,bytes);b=transition(out.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);cl->ResourceBarrier(1,&b);hr(cl->Close(),"Close");
+        ID3D12CommandList* lists[]={cl.Get()};auto t=Clock::now();q->ExecuteCommandLists(1,lists);uint64_t value=batches+1;hr(q->Signal(fence.Get(),value),"GPU Signal");hr(fence->SetEventOnCompletion(value,event.h),"GPU Fence");DWORD w=WaitForSingleObjectEx(event.h,15000,FALSE);if(w!=WAIT_OBJECT_0){HRESULT reason=dev->GetDeviceRemovedReason();s.log("GPU TIMEOUT/WAIT="+std::to_string(w)+" device_reason="+hex(uint32_t(reason)));gpuUnsafe=true; // Preserve objects while commands may still be in flight. Process exit reclaims them.
+            q.Detach(); ca.Detach(); cl.Detach(); fence.Detach(); out.Detach(); read.Detach(); ps.Detach(); rs.Detach(); dev.Detach(); event.h=INVALID_HANDLE_VALUE;
+            throw std::runtime_error("GPU fence sem conclusao em 15s; encerre e reabra o app antes de repetir");}if(fence->GetCompletedValue()==UINT64_MAX)throw std::runtime_error("GPU device removed: "+hex(uint32_t(dev->GetDeviceRemovedReason())));sum+=duration<double,std::milli>(Clock::now()-t).count();
+        D3D12_RANGE range{0,SIZE_T(bytes)};void* ptr=nullptr;hr(read->Map(0,&range,&ptr),"GPU Map");size_t bad=first_mismatch(static_cast<const uint32_t*>(ptr),reference[k].data(),count);uint32_t got=bad<count?static_cast<uint32_t*>(ptr)[bad]:0;D3D12_RANGE noWrite{0,0};read->Unmap(0,&noWrite);if(bad<count)report_diff("GPU",bad*4,reference[k][bad],got);++batches;
+        if(Clock::now()>=next){s.log("GPU HEARTBEAT dispatches="+std::to_string(batches)+" media fila+copia ms="+num(sum/batches));next=Clock::now()+seconds(5);}
+    }s.log("GPU PASS dispatches="+std::to_string(batches)+" resultados="+std::to_string(batches*count)+"; compute, nao rasterizacao completa");
+}
+void combined(State& s,const Settings& cfg,Clock::time_point end){std::exception_ptr e;std::thread t([&]{try{cpu(s,cfg,end);}catch(...){e=std::current_exception();s.stop=true;}});std::exception_ptr g;try{gpu(s,end);}catch(...){g=std::current_exception();s.stop=true;}t.join();if(e){try{std::rethrow_exception(e);}catch(const Cancelled&){}catch(...){std::rethrow_exception(e);}}if(g){try{std::rethrow_exception(g);}catch(const Inconclusive&){s.stop=false;throw;}}if(e)std::rethrow_exception(e);check(s);}
+} // anonymous
+void State::log(const std::string& msg){std::lock_guard<std::mutex> lock(mutex);std::string line=utc()+" "+msg+"\r\n";screen+=line;if(screen.size()>16000)screen.erase(0,screen.size()-12000);Handle h(file(local+L"\\qa_log.txt",GENERIC_WRITE,OPEN_ALWAYS,FILE_FLAG_WRITE_THROUGH,FILE_SHARE_READ|FILE_SHARE_WRITE));if(!h){logError=true;return;}LARGE_INTEGER zero{};if(!SetFilePointerEx(h.h,zero,nullptr,FILE_END)){logError=true;return;}DWORD n=0;if(!WriteFile(h.h,line.data(),DWORD(line.size()),&n,nullptr)||n!=line.size()||!FlushFileBuffers(h.h))logError=true;}
+std::string State::snapshot(){std::lock_guard<std::mutex> lock(mutex);return screen;}
+void State::load(){std::lock_guard<std::mutex> lock(mutex);Handle h(file(local+L"\\qa_log.txt",GENERIC_READ,OPEN_EXISTING,0,FILE_SHARE_READ|FILE_SHARE_WRITE));if(!h)return;LARGE_INTEGER len{};if(!GetFileSizeEx(h.h,&len))return;uint64_t start=len.QuadPart>12000?uint64_t(len.QuadPart)-12000:0;LARGE_INTEGER p{};p.QuadPart=start;if(!SetFilePointerEx(h.h,p,nullptr,FILE_BEGIN))return;std::vector<char> b(size_t(len.QuadPart-start)+1);DWORD n=0;if(ReadFile(h.h,b.data(),DWORD(b.size()-1),&n,nullptr))screen.assign(b.data(),n);auto a=screen.rfind("SESSION START"),z=screen.rfind("SESSION END");if(a!=std::string::npos&&(z==std::string::npos||a>z))screen+="\r\nAVISO: sessao anterior sem encerramento registrado (queda, travamento, suspensao ou encerramento forcado).\r\n";else if(a==std::string::npos&&z==std::string::npos&&!screen.empty())screen+="\r\nAVISO: trecho final sem encerramento; consulte o log completo.\r\n";}
+void run(State& s,std::string test,Settings cfg){
+    std::string result="PASS";s.logError=false;bool partial=false;
+    try{s.log("SESSION START "+test+" minutos_por_etapa="+std::to_string(cfg.minutes)+" logical="+std::to_string(cfg.logical)+" gameMode="+(cfg.gameMode?"sim":"nao/nao confirmado")+" memory_limit_MiB="+std::to_string(cfg.memoryLimit/MiB));
+        auto deadline=[&]{return Clock::now()+minutes(cfg.minutes);};
+        auto stage=[&](auto task){check(s);try{task();}catch(const Inconclusive& e){if(test!="COMPLETO")throw;partial=true;s.log(std::string("ETAPA INCONCLUSIVA: ")+e.what());}};
+        if(test=="SSD"||test=="COMPLETO")stage([&]{ssd(s,cfg);});
+        if(test=="CPU"||test=="COMPLETO")stage([&]{cpu(s,cfg,deadline());});
+        if(test=="RAM"||test=="COMPLETO")stage([&]{ram(s,cfg,deadline());});
+        if(test=="GPU"||test=="COMPLETO")stage([&]{gpu(s,deadline());});
+        if(test=="COMBINADO"||test=="COMPLETO")stage([&]{combined(s,cfg,deadline());});
+        if(partial)result="INCONCLUSIVO_PARCIAL";
+    }catch(const Cancelled&){result="CANCELADO";}catch(const Inconclusive& e){result="INCONCLUSIVO";s.log(e.what());}catch(const Integrity& e){result="FALHA_INTEGRIDADE";s.log(e.what());}catch(const std::exception& e){result="ERRO_EXECUCAO";s.log(e.what());}catch(...){result="ERRO_DESCONHECIDO";}
+    s.log("SESSION END "+result+"; PASS significa somente cobertura executada");s.running=false;
+}
+} // namespace qa
