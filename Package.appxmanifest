@@ -14,5 +14,5 @@
       <uap:SplashScreen Image="Assets\Splash.png" BackgroundColor="#0E141C" />
     </uap:VisualElements>
   </Application></Applications>
-  <Capabilities><rescap:Capability Name="expandedResources" /></Capabilities>
+  <Capabilities><Capability Name="privateNetworkClientServer" /><rescap:Capability Name="expandedResources" /></Capabilities>
 </Package>
