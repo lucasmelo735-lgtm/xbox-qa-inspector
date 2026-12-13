@@ -50,7 +50,7 @@ struct Region {
 };
 std::string hex(uint64_t v){std::ostringstream o;o<<"0x"<<std::uppercase<<std::hex<<v;return o.str();}
 std::string num(double v){std::ostringstream o;o<<std::fixed<<std::setprecision(2)<<v;return o.str();}
-std::string utc(){SYSTEMTIME t{};GetSystemTime(&t);char buf[64];sprintf_s(buf,"%04u-%02u-%02uT%02u:%02u:%02uZ",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);return buf;}
+std::string utc(){SYSTEMTIME t{};GetSystemTime(&t);char buf[64];sprintf_s(buf,"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,t.wMilliseconds);return buf;}
 std::string utf8(const wchar_t* w){int n=WideCharToMultiByte(CP_UTF8,0,w,-1,nullptr,0,nullptr,nullptr);if(n<=0)return "?";std::string x(n,'\0');WideCharToMultiByte(CP_UTF8,0,w,-1,&x[0],n,nullptr,nullptr);x.pop_back();return x;}
 void check(State& s){if(s.stop.load())throw Cancelled{};}
 void failwin(const char* what){DWORD e=GetLastError();throw std::runtime_error(std::string(what)+" Win32="+std::to_string(e)+" ("+hex(e)+")");}
@@ -102,22 +102,22 @@ void cpu(State& s,const Settings& cfg,Clock::time_point end,PulseGate* gate=null
             if(fma){float floats[8];cpu_fma(rounds,floats);for(unsigned j=0;j<8;j++)if(floats[j]!=(float(j+1)+rounds*0.125f))throw Integrity("CPU FMA divergencia worker="+std::to_string(idx));}
             ++batches;k=(k+1)%cases;
         }
-    }catch(...){std::lock_guard<std::mutex> lk(errorMutex);if(!error)error=std::current_exception();abort=true;}};
-    std::vector<std::thread> pool;try{for(unsigned i=0;i<n;i++)pool.emplace_back(work,i);}catch(...){abort=true;for(auto& t:pool)t.join();throw;}
+    }catch(...){std::lock_guard<std::mutex> lk(errorMutex);if(!error)error=std::current_exception();abort=true;if(gate)gate->finish();}};
+    std::vector<std::thread> pool;try{for(unsigned i=0;i<n;i++)pool.emplace_back(work,i);}catch(...){abort=true;if(gate)gate->finish();for(auto& t:pool)t.join();throw;}
     auto next=Clock::now()+seconds(5);while(!abort&&!s.stop&&Clock::now()<end){if(gate){std::lock_guard<std::mutex> l(gate->m);if(gate->done)break;}std::this_thread::sleep_for(milliseconds(20));if(Clock::now()>=next){s.log("CPU HEARTBEAT lotes_verificados="+std::to_string(batches.load()));next=Clock::now()+seconds(5);}}
     abort=true;for(auto& t:pool)t.join();if(error)std::rethrow_exception(error);check(s);if(!batches)throw Inconclusive("CPU nao completou nenhum lote");s.log("CPU PASS lotes="+std::to_string(batches.load()));
 }
 void ram(State& s,const Settings& cfg,Clock::time_point end){
     uint64_t free=cfg.memoryLimit>cfg.memoryUsed?cfg.memoryLimit-cfg.memoryUsed:0;
     if(free<384*MiB)throw Inconclusive("Limite de memoria insuficiente ou indisponivel");
-    size_t bytes=size_t(std::min<uint64_t>(3072*MiB,(free-256*MiB)*7/10));bytes=bytes/(64*MiB)*(64*MiB);
+    size_t bytes=size_t(std::min<uint64_t>(3072*MiB,(free-256*MiB)*7/10));if(cfg.ramMiB)bytes=std::min(bytes,size_t(cfg.ramMiB)*size_t(MiB));bytes=bytes/(64*MiB)*(64*MiB);
     if(bytes<64*MiB)throw Inconclusive("RAM: orcamento menor que 64 MiB");
     s.log("RAM START alocacao="+std::to_string(bytes/MiB)+" MiB; limite do app="+std::to_string(cfg.memoryLimit/MiB)+" MiB; mapeamento fisico desconhecido");
     Region mem(bytes);auto p=mem.words();size_t count=bytes/4;uint64_t passes=0;uint32_t seed=seed_now();
     auto next=Clock::now()+seconds(5);
     for(unsigned pass=0;Clock::now()<end||passes==0;pass++){
-        check(s);unsigned mode=pass%4;
-        auto pattern=[&](size_t i){switch(mode){case 0:return (i&1)?0xaaaaaaaau:0x55555555u;case 1:return (i&1)?0x55555555u:0xaaaaaaaau;case 2:return data_word(i,seed);default:return ~data_word(i,seed);}};
+        check(s);unsigned mode=pass%8;
+        auto pattern=[&](size_t i){switch(mode){case 0:return (i&1)?0xaaaaaaaau:0x55555555u;case 1:return (i&1)?0x55555555u:0xaaaaaaaau;case 2:return data_word(i,seed);case 3:return ~data_word(i,seed);case 4:return 0u;case 5:return 0xffffffffu;case 6:return uint32_t(1u<<(i%32));default:return ~uint32_t(1u<<(i%32));}};
         s.log("RAM escrita padrao="+std::to_string(mode));
         for(size_t i=0;i<count;i++){p[i]=pattern(i);if((i&0xfffff)==0){check(s);if(Clock::now()>=next){s.log("RAM escrita MiB="+std::to_string(i*4/MiB));next=Clock::now()+seconds(5);}}}
         // Whole region is populated before verification, not write/read on a small hot cache line.
@@ -127,6 +127,7 @@ void ram(State& s,const Settings& cfg,Clock::time_point end){
     }s.log("RAM PASS ciclos="+std::to_string(passes)+" MiB por ciclo="+std::to_string(bytes/MiB));
 }
 void ssd(State& s,const Settings& cfg){
+    s.stage("QA-001","SSD escrita sequencial");
     const DWORD block=1024*1024, block4k=4096;const unsigned blocks=cfg.ssdMiB;uint64_t bytes=uint64_t(block)*blocks;
     std::wstring path=s.local+L"\\qa_ssd_test.bin";uint32_t seed=seed_now();
     s.log("SSD START arquivo proprio LocalState; bytes="+std::to_string(bytes)+" seed="+hex(seed)+"; nenhum acesso bruto");
@@ -137,14 +138,15 @@ void ssd(State& s,const Settings& cfg){
     s.log(std::string("SSD modo escrita=")+(direct?"NO_BUFFERING + WRITE_THROUGH":"cache + WRITE_THROUGH"));
     Stats writes;auto next=Clock::now()+seconds(5);
     for(unsigned i=0;i<blocks;i++){check(s);fill_words(writeBuf.words(),block/4,uint64_t(i)*block/4,seed);auto t=Clock::now();exact_write(h.h,writeBuf.p,block);writes.add(t,block);if(Clock::now()>=next){s.log("SSD WRITE offset="+std::to_string(uint64_t(i+1)*block));next=Clock::now()+seconds(5);}}
-    s.log("SSD FLUSH inicio");auto ft=Clock::now();flush(h.h);s.log("SSD FLUSH ms="+num(duration<double,std::milli>(Clock::now()-ft).count())+"; "+writes.summary());h.close();
+    s.log("SSD FLUSH inicio");auto ft=Clock::now();flush(h.h);s.log("SSD FLUSH ms="+num(duration<double,std::milli>(Clock::now()-ft).count())+"; "+writes.summary());h.close();s.log("SSD WRITE END dados enviados e flush concluido");
+    s.stage("QA-002","SSD leitura sequencial");
     h.h=file(path,GENERIC_READ,OPEN_EXISTING,direct?FILE_FLAG_NO_BUFFERING:0);
     if(!h){DWORD e=GetLastError();if(!direct||(e!=ERROR_INVALID_PARAMETER&&e!=ERROR_NOT_SUPPORTED&&e!=ERROR_INVALID_FUNCTION))failwin("SSD reabrir leitura");direct=false;h.h=file(path,GENERIC_READ,OPEN_EXISTING);if(!h)failwin("SSD reabrir com cache");s.log("SSD leitura sem cache recusada codigo="+std::to_string(e)+"; fallback com cache");}
     LARGE_INTEGER size{};if(!GetFileSizeEx(h.h,&size))failwin("SSD tamanho");if(uint64_t(size.QuadPart)!=bytes)throw Integrity("SSD tamanho incorreto");
     std::vector<unsigned> order(blocks);std::iota(order.begin(),order.end(),0);std::mt19937 rng(seed);
     auto read_one=[&](uint64_t off,DWORD n,Stats& st){check(s);auto t=Clock::now();seek(h.h,off);exact_read(h.h,readBuf.p,n);st.add(t,n);fill_words(writeBuf.words(),n/4,off/4,seed);size_t bad=first_mismatch(readBuf.words(),writeBuf.words(),n/4);if(bad!=n/4)report_diff("SSD",off+bad*4,writeBuf.words()[bad],readBuf.words()[bad]);if(Clock::now()>=next){s.log("SSD READ offset="+std::to_string(off)+" bytes_verificados="+std::to_string(st.bytes));next=Clock::now()+seconds(5);}};
-    for(unsigned pass=0;pass<cfg.readPasses;pass++){if(pass==0)std::iota(order.begin(),order.end(),0);else std::shuffle(order.begin(),order.end(),rng);Stats read;s.log(std::string("SSD READ START ")+(pass==0?"sequencial":"aleatoria 1MiB")+" passagem="+std::to_string(pass+1));for(unsigned i:order)read_one(uint64_t(i)*block,block,read);s.log("SSD READ PASS "+read.summary());}
-    Stats random4k;s.log("SSD RANDOM 4KiB START 4096 operacoes QD1");std::uniform_int_distribution<uint64_t> dist(0,bytes/block4k-1);for(int i=0;i<4096;i++)read_one(dist(rng)*block4k,block4k,random4k);s.log("SSD RANDOM 4KiB PASS "+random4k.summary()+" IOPS="+num(4096.0*1000/std::max(0.001,std::accumulate(random4k.times.begin(),random4k.times.end(),0.0))));
+    for(unsigned pass=0;pass<cfg.readPasses;pass++){if(pass==0)std::iota(order.begin(),order.end(),0);else std::shuffle(order.begin(),order.end(),rng);Stats read;s.stage(pass==0?"QA-002":"QA-003",pass==0?"SSD leitura sequencial":"SSD leitura aleatoria");s.log(std::string("SSD READ START ")+(pass==0?"sequencial":"aleatoria 1MiB")+" passagem="+std::to_string(pass+1));for(unsigned i:order)read_one(uint64_t(i)*block,block,read);s.log("SSD READ PASS "+read.summary());}
+    Stats random4k;s.stage("QA-003","SSD leitura aleatoria 4KiB");s.log("SSD RANDOM 4KiB START 4096 operacoes QD1");std::uniform_int_distribution<uint64_t> dist(0,bytes/block4k-1);for(int i=0;i<4096;i++)read_one(dist(rng)*block4k,block4k,random4k);s.log("SSD RANDOM 4KiB PASS "+random4k.summary()+" IOPS="+num(4096.0*1000/std::max(0.001,std::accumulate(random4k.times.begin(),random4k.times.end(),0.0))));
     h.close();if(!DeleteFileW(path.c_str()))s.log("SSD AVISO arquivo de teste permaneceu: "+std::to_string(GetLastError()));
     if(!direct)throw Inconclusive("SSD dados conferem, mas leitura/escrita sem cache nao foi confirmada");s.log("SSD PASS logico: bytes conferem; sem SMART, sem setores fisicos, QD1; nao isola SSD de PCIe/RAM/SoC");
 }
@@ -233,22 +235,26 @@ void transient(State& s,const Settings& cfg){
     }catch(...){gate.finish();if(ct.joinable())ct.join();if(gt.joinable())gt.join();throw;}
 }
 } // anonymous
-void State::log(const std::string& msg){std::lock_guard<std::mutex> lock(mutex);std::string line=utc()+" "+msg+"\r\n";screen+=line;if(screen.size()>16000)screen.erase(0,screen.size()-12000);Handle h(file(local+L"\\qa_log.txt",GENERIC_WRITE,OPEN_ALWAYS,FILE_FLAG_WRITE_THROUGH,FILE_SHARE_READ|FILE_SHARE_WRITE));if(!h){logError=true;return;}LARGE_INTEGER zero{};if(!SetFilePointerEx(h.h,zero,nullptr,FILE_END)){logError=true;return;}DWORD n=0;if(!WriteFile(h.h,line.data(),DWORD(line.size()),&n,nullptr)||n!=line.size()||!FlushFileBuffers(h.h))logError=true;}
+void State::stage(const std::string& code,const std::string& name){{std::lock_guard<std::mutex> lock(mutex);currentStage=code;currentName=name;}log("STAGE START "+code+" "+name);}
+std::string State::status(){std::lock_guard<std::mutex> lock(mutex);return currentStage+" | "+currentName;}
+void State::trace(const std::string& msg){(void)msg;}
+void State::log(const std::string& msg){std::lock_guard<std::mutex> lock(mutex);std::string line=utc()+" session="+session+" stage="+currentStage+" seq="+std::to_string(++sequence)+" "+msg+"\r\n";screen+=line;if(screen.size()>16000)screen.erase(0,screen.size()-12000);Handle h(file(local+L"\\qa_log.txt",GENERIC_WRITE,OPEN_ALWAYS,FILE_FLAG_WRITE_THROUGH,FILE_SHARE_READ|FILE_SHARE_WRITE));if(!h){logError=true;return;}LARGE_INTEGER zero{};if(!SetFilePointerEx(h.h,zero,nullptr,FILE_END)){logError=true;return;}DWORD n=0;if(!WriteFile(h.h,line.data(),DWORD(line.size()),&n,nullptr)||n!=line.size()||!FlushFileBuffers(h.h))logError=true;}
 std::string State::snapshot(){std::lock_guard<std::mutex> lock(mutex);return screen;}
 void State::load(){std::lock_guard<std::mutex> lock(mutex);Handle h(file(local+L"\\qa_log.txt",GENERIC_READ,OPEN_EXISTING,0,FILE_SHARE_READ|FILE_SHARE_WRITE));if(!h)return;LARGE_INTEGER len{};if(!GetFileSizeEx(h.h,&len))return;uint64_t start=len.QuadPart>12000?uint64_t(len.QuadPart)-12000:0;LARGE_INTEGER p{};p.QuadPart=start;if(!SetFilePointerEx(h.h,p,nullptr,FILE_BEGIN))return;std::vector<char> b(size_t(len.QuadPart-start)+1);DWORD n=0;if(ReadFile(h.h,b.data(),DWORD(b.size()-1),&n,nullptr))screen.assign(b.data(),n);auto a=screen.rfind("SESSION START"),z=screen.rfind("SESSION END");if(a!=std::string::npos&&(z==std::string::npos||a>z))screen+="\r\nAVISO: sessao anterior sem encerramento registrado (queda, travamento, suspensao ou encerramento forcado).\r\n";else if(a==std::string::npos&&z==std::string::npos&&!screen.empty())screen+="\r\nAVISO: trecho final sem encerramento; consulte o log completo.\r\n";}
 void run(State& s,std::string test,Settings cfg){
     std::string result="PASS";s.logError=false;bool partial=false;
+    {std::lock_guard<std::mutex> lock(s.mutex);s.session=utc()+"-"+std::to_string(GetTickCount64());s.sequence=0;s.currentStage="INIT";s.currentName=test;}
     try{s.log("SESSION START "+test+" minutos_por_etapa="+std::to_string(cfg.minutes)+" logical="+std::to_string(cfg.logical)+" gameMode="+(cfg.gameMode?"sim":"nao/nao confirmado")+" memory_limit_MiB="+std::to_string(cfg.memoryLimit/MiB));
         auto deadline=[&]{return Clock::now()+minutes(cfg.minutes);};
-        auto stage=[&](auto task){check(s);try{task();}catch(const Inconclusive& e){if(test!="COMPLETO")throw;partial=true;s.log(std::string("ETAPA INCONCLUSIVA: ")+e.what());}};
-        if(test=="TRANSIENT")stage([&]{transient(s,cfg);});
-        if(test=="SSD"||test=="COMPLETO")stage([&]{ssd(s,cfg);});
-        if(test=="CPU"||test=="COMPLETO")stage([&]{cpu(s,cfg,deadline());});
-        if(test=="RAM"||test=="COMPLETO")stage([&]{ram(s,cfg,deadline());});
-        if(test=="GPU"||test=="COMPLETO")stage([&]{gpu(s,deadline());});
-        if(test=="COMBINADO"||test=="COMPLETO")stage([&]{combined(s,cfg,deadline());});
+        auto stage=[&](const std::string& code,const std::string& name,auto task){check(s);s.stage(code,name);try{task();check(s);s.log("STAGE END "+code+" PASS");}catch(const Inconclusive& e){s.log("STAGE END "+code+" INCONCLUSIVO "+e.what());if(test!="COMPLETO"&&test!="POWER_AUTO")throw;partial=true;}catch(const Cancelled&){s.log("STAGE END "+code+" CANCELADO");throw;}catch(...){s.log("STAGE END "+code+" ERRO");throw;}};
+        if(test=="TRANSIENT")stage("QA-010","Transiente",[&]{transient(s,cfg);});
+        if(test=="SSD"||test=="COMPLETO")stage("QA-SSD","SSD",[&]{ssd(s,cfg);});
+        if(test=="CPU"||test=="COMPLETO")stage("QA-004","CPU",[&]{cpu(s,cfg,deadline());});
+        if(test=="RAM"||test=="COMPLETO")stage("QA-005","RAM",[&]{ram(s,cfg,deadline());});
+        if(test=="GPU"||test=="COMPLETO")stage("QA-006","GPU compute",[&]{gpu(s,deadline());});
+        if(test=="COMBINADO"||test=="COMPLETO")stage("QA-009","CPU + GPU",[&]{combined(s,cfg,deadline());});
         if(partial)result="INCONCLUSIVO_PARCIAL";
     }catch(const Cancelled&){result="CANCELADO";}catch(const Inconclusive& e){result="INCONCLUSIVO";s.log(e.what());}catch(const Integrity& e){result="FALHA_INTEGRIDADE";s.log(e.what());}catch(const std::exception& e){result="ERRO_EXECUCAO";s.log(e.what());}catch(...){result="ERRO_DESCONHECIDO";}
-    s.log("SESSION END "+result+"; PASS significa somente cobertura executada");s.running=false;
+    s.log("SESSION END "+result+"; PASS significa somente cobertura executada");{std::lock_guard<std::mutex> lock(s.mutex);s.currentName=result;}s.running=false;
 }
 } // namespace qa
