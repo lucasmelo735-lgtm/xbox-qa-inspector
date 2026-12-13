@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+ xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
- IgnorableNamespaces="uap rescap">
+ IgnorableNamespaces="uap mp rescap">
   <Identity Name="UPStation.XboxQAInspector" Publisher="CN=UPStation QA Test" Version="0.1.0.0" />
+  <mp:PhoneIdentity PhoneProductId="7d2d3407-2979-4a13-9849-3471c0c678c2" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
   <Properties><DisplayName>UPStation Xbox QA Inspector</DisplayName><PublisherDisplayName>UPStation Games</PublisherDisplayName><Logo>Assets\StoreLogo.png</Logo></Properties>
   <Dependencies><TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.19041.0" MaxVersionTested="10.0.22621.0" /></Dependencies>
   <Resources><Resource Language="en-us" /></Resources>
