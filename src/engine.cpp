@@ -107,7 +107,7 @@ void ram(State& s,const Settings& cfg,Clock::time_point end){
     }s.log("RAM PASS ciclos="+std::to_string(passes)+" MiB por ciclo="+std::to_string(bytes/MiB));
 }
 void ssd(State& s,const Settings& cfg){
-    const DWORD block=1024*1024, small=4096;const unsigned blocks=cfg.ssdMiB;uint64_t bytes=uint64_t(block)*blocks;
+    const DWORD block=1024*1024, block4k=4096;const unsigned blocks=cfg.ssdMiB;uint64_t bytes=uint64_t(block)*blocks;
     std::wstring path=s.local+L"\\qa_ssd_test.bin";uint32_t seed=seed_now();
     s.log("SSD START arquivo proprio LocalState; bytes="+std::to_string(bytes)+" seed="+hex(seed)+"; nenhum acesso bruto");
     // Own filename only, truncate/reuse if an interrupted run left it. Never enumerate or alter other files.
@@ -124,7 +124,7 @@ void ssd(State& s,const Settings& cfg){
     std::vector<unsigned> order(blocks);std::iota(order.begin(),order.end(),0);std::mt19937 rng(seed);
     auto read_one=[&](uint64_t off,DWORD n,Stats& st){check(s);auto t=Clock::now();seek(h.h,off);exact_read(h.h,readBuf.p,n);st.add(t,n);fill_words(writeBuf.words(),n/4,off/4,seed);size_t bad=first_mismatch(readBuf.words(),writeBuf.words(),n/4);if(bad!=n/4)report_diff("SSD",off+bad*4,writeBuf.words()[bad],readBuf.words()[bad]);if(Clock::now()>=next){s.log("SSD READ offset="+std::to_string(off)+" bytes_verificados="+std::to_string(st.bytes));next=Clock::now()+seconds(5);}};
     for(unsigned pass=0;pass<cfg.readPasses;pass++){if(pass==0)std::iota(order.begin(),order.end(),0);else std::shuffle(order.begin(),order.end(),rng);Stats read;s.log(std::string("SSD READ START ")+(pass==0?"sequencial":"aleatoria 1MiB")+" passagem="+std::to_string(pass+1));for(unsigned i:order)read_one(uint64_t(i)*block,block,read);s.log("SSD READ PASS "+read.summary());}
-    Stats random4k;s.log("SSD RANDOM 4KiB START 4096 operacoes QD1");std::uniform_int_distribution<uint64_t> dist(0,bytes/small-1);for(int i=0;i<4096;i++)read_one(dist(rng)*small,small,random4k);s.log("SSD RANDOM 4KiB PASS "+random4k.summary()+" IOPS="+num(4096.0*1000/std::max(0.001,std::accumulate(random4k.times.begin(),random4k.times.end(),0.0))));
+    Stats random4k;s.log("SSD RANDOM 4KiB START 4096 operacoes QD1");std::uniform_int_distribution<uint64_t> dist(0,bytes/block4k-1);for(int i=0;i<4096;i++)read_one(dist(rng)*block4k,block4k,random4k);s.log("SSD RANDOM 4KiB PASS "+random4k.summary()+" IOPS="+num(4096.0*1000/std::max(0.001,std::accumulate(random4k.times.begin(),random4k.times.end(),0.0))));
     h.close();if(!DeleteFileW(path.c_str()))s.log("SSD AVISO arquivo de teste permaneceu: "+std::to_string(GetLastError()));
     if(!direct)throw Inconclusive("SSD dados conferem, mas leitura/escrita sem cache nao foi confirmada");s.log("SSD PASS logico: bytes conferem; sem SMART, sem setores fisicos, QD1; nao isola SSD de PCIe/RAM/SoC");
 }
