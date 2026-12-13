@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -67,7 +68,26 @@ struct Stats {
     std::string summary() {if(times.empty())return "sem operacoes";double sum=std::accumulate(times.begin(),times.end(),0.0);std::sort(times.begin(),times.end());size_t p=(times.size()-1)*95/100;return "MiB="+num(double(bytes)/MiB)+" MiB/s E/S="+num((double(bytes)/MiB)/(std::max(sum,0.001)/1000))+" p95_ms="+num(times[p])+" max_ms="+num(times.back());}
 };
 bool avx2(bool& fma){int a[4];__cpuid(a,0);int max=a[0];fma=false;if(max<7)return false;__cpuid(a,1);bool hasFma=(a[2]&(1<<12))!=0;if(!(a[2]&(1<<27))||!(a[2]&(1<<28))||(_xgetbv(0)&6)!=6)return false;__cpuidex(a,7,0);bool ok=(a[1]&(1<<5))!=0;fma=ok&&hasFma;return ok;}
-void cpu(State& s,const Settings& cfg,Clock::time_point end){
+struct PulseGate {
+    std::mutex m; std::condition_variable cv; unsigned mask=0, inFlight=0, readyCpu=0, readyGpu=0; bool done=false;
+    bool enter(State& s,unsigned bit,Clock::time_point end) {
+        std::unique_lock<std::mutex> l(m);
+        while(!done&&!s.stop&&Clock::now()<end) {
+            if(mask&bit){++inFlight;return true;}
+            cv.wait_for(l,milliseconds(5));
+        } return false;
+    }
+    void leave(){std::lock_guard<std::mutex> l(m);--inFlight;cv.notify_all();}
+    void ready(unsigned bit){std::lock_guard<std::mutex> l(m);if(bit==1)++readyCpu;else ++readyGpu;cv.notify_all();}
+    void finish(){std::lock_guard<std::mutex> l(m);done=true;mask=0;cv.notify_all();}
+};
+struct Permit {
+    PulseGate* gate; bool acquired;
+    Permit(PulseGate* g,State& s,unsigned bit,Clock::time_point end):gate(g),acquired(!g||g->enter(s,bit,end)){}
+    ~Permit(){if(gate&&acquired)gate->leave();}
+    explicit operator bool()const{return acquired;}
+};
+void cpu(State& s,const Settings& cfg,Clock::time_point end,PulseGate* gate=nullptr){
     bool fma=false;bool avx=avx2(fma);unsigned n=std::max(1u,std::min(32u,cfg.threads?cfg.threads:cfg.logical));
     s.log("CPU START workers="+std::to_string(n)+" AVX2="+(avx?"sim":"nao")+" FMA="+(fma?"sim":"nao")+"; sem medicao direta de ocupacao fisica");
     std::atomic<bool> abort{false};std::atomic<uint64_t> batches{0};std::mutex errorMutex;std::exception_ptr error;
@@ -76,7 +96,7 @@ void cpu(State& s,const Settings& cfg,Clock::time_point end){
         uint32_t seed=0x12345678u+idx*0x9e3779b9u;
         std::array<std::array<uint32_t,8>,cases> refs{};
         for(unsigned k=0;k<cases;k++)for(unsigned j=0;j<8;j++)refs[k][j]=compute_ref(k*8+j,seed,rounds);
-        unsigned k=0;while(!abort&&!s.stop&&Clock::now()<end){uint32_t out[8];
+        if(gate)gate->ready(1); unsigned k=0;while(!abort&&!s.stop&&Clock::now()<end){Permit permit(gate,s,1,end);if(!permit)break;uint32_t out[8];
             if(avx)cpu_avx(k*8,seed,rounds,out);else for(unsigned j=0;j<8;j++){volatile uint32_t x=(k*8+j)^seed;for(unsigned r=0;r<rounds;r++)x=step32(x);out[j]=x;}
             for(unsigned j=0;j<8;j++)if(out[j]!=refs[k][j])report_diff("CPU worker ",j*4,refs[k][j],out[j]);
             if(fma){float floats[8];cpu_fma(rounds,floats);for(unsigned j=0;j<8;j++)if(floats[j]!=(float(j+1)+rounds*0.125f))throw Integrity("CPU FMA divergencia worker="+std::to_string(idx));}
@@ -84,7 +104,7 @@ void cpu(State& s,const Settings& cfg,Clock::time_point end){
         }
     }catch(...){std::lock_guard<std::mutex> lk(errorMutex);if(!error)error=std::current_exception();abort=true;}};
     std::vector<std::thread> pool;try{for(unsigned i=0;i<n;i++)pool.emplace_back(work,i);}catch(...){abort=true;for(auto& t:pool)t.join();throw;}
-    auto next=Clock::now()+seconds(5);while(!abort&&!s.stop&&Clock::now()<end){std::this_thread::sleep_for(milliseconds(100));if(Clock::now()>=next){s.log("CPU HEARTBEAT lotes_verificados="+std::to_string(batches.load()));next=Clock::now()+seconds(5);}}
+    auto next=Clock::now()+seconds(5);while(!abort&&!s.stop&&Clock::now()<end){if(gate){std::lock_guard<std::mutex> l(gate->m);if(gate->done)break;}std::this_thread::sleep_for(milliseconds(20));if(Clock::now()>=next){s.log("CPU HEARTBEAT lotes_verificados="+std::to_string(batches.load()));next=Clock::now()+seconds(5);}}
     abort=true;for(auto& t:pool)t.join();if(error)std::rethrow_exception(error);check(s);if(!batches)throw Inconclusive("CPU nao completou nenhum lote");s.log("CPU PASS lotes="+std::to_string(batches.load()));
 }
 void ram(State& s,const Settings& cfg,Clock::time_point end){
@@ -132,7 +152,7 @@ D3D12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE type){D3D12_HEAP_PROPERTIES h{};h.Typ
 D3D12_RESOURCE_DESC buffer(uint64_t bytes,D3D12_RESOURCE_FLAGS flags){D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;d.Width=bytes;d.Height=1;d.DepthOrArraySize=1;d.MipLevels=1;d.Format=DXGI_FORMAT_UNKNOWN;d.SampleDesc.Count=1;d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;d.Flags=flags;return d;}
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r,D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after){D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.pResource=r;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;b.Transition.StateBefore=before;b.Transition.StateAfter=after;return b;}
 std::atomic<bool> gpuUnsafe{false};
-void gpu(State& s,Clock::time_point end){
+void gpu(State& s,Clock::time_point end,PulseGate* gate=nullptr){
     if(gpuUnsafe)throw Inconclusive("Reabra o aplicativo apos timeout da GPU antes de repetir");
     s.log("GPU START D3D12 compute; sem WARP; inicializacao");
     ComPtr<IDXGIFactory4> factory;hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"CreateDXGIFactory1");ComPtr<IDXGIAdapter1> chosen;ComPtr<ID3D12Device> dev;
@@ -149,7 +169,7 @@ void gpu(State& s,Clock::time_point end){
     std::array<std::vector<uint32_t>,variants> reference;std::array<uint32_t,variants> seeds{};uint32_t seed=seed_now();for(unsigned k=0;k<variants;k++){check(s);seeds[k]=mix32(seed+k);reference[k].resize(count);for(unsigned i=0;i<count;i++)reference[k][i]=compute_ref(i,seeds[k],rounds);}
     s.log("GPU referencias CPU prontas; lanes="+std::to_string(count)+" rounds="+std::to_string(rounds));
     uint64_t batches=0;auto next=Clock::now()+seconds(5);double sum=0;
-    while(Clock::now()<end||batches==0){check(s);unsigned k=unsigned(batches%variants);uint32_t constants[4]={seeds[k],rounds,count,0};
+    if(gate)gate->ready(2);while(Clock::now()<end||(!gate&&batches==0)){check(s);Permit permit(gate,s,2,end);if(!permit)break;unsigned k=unsigned(batches%variants);uint32_t constants[4]={seeds[k],rounds,count,0};
         hr(ca->Reset(),"Allocator Reset");hr(cl->Reset(ca.Get(),ps.Get()),"List Reset");cl->SetComputeRootSignature(rs.Get());cl->SetComputeRootUnorderedAccessView(0,out->GetGPUVirtualAddress());cl->SetComputeRoot32BitConstants(1,4,constants,0);cl->Dispatch(count/256,1,1);
         auto b=transition(out.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);cl->ResourceBarrier(1,&b);cl->CopyBufferRegion(read.Get(),0,out.Get(),0,bytes);b=transition(out.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);cl->ResourceBarrier(1,&b);hr(cl->Close(),"Close");
         ID3D12CommandList* lists[]={cl.Get()};auto t=Clock::now();q->ExecuteCommandLists(1,lists);uint64_t value=batches+1;hr(q->Signal(fence.Get(),value),"GPU Signal");hr(fence->SetEventOnCompletion(value,event.h),"GPU Fence");DWORD w=WaitForSingleObjectEx(event.h,15000,FALSE);if(w!=WAIT_OBJECT_0){HRESULT reason=dev->GetDeviceRemovedReason();s.log("GPU TIMEOUT/WAIT="+std::to_string(w)+" device_reason="+hex(uint32_t(reason)));gpuUnsafe=true; // Preserve objects while commands may still be in flight. Process exit reclaims them.
@@ -157,9 +177,61 @@ void gpu(State& s,Clock::time_point end){
             throw std::runtime_error("GPU fence sem conclusao em 15s; encerre e reabra o app antes de repetir");}if(fence->GetCompletedValue()==UINT64_MAX)throw std::runtime_error("GPU device removed: "+hex(uint32_t(dev->GetDeviceRemovedReason())));sum+=duration<double,std::milli>(Clock::now()-t).count();
         D3D12_RANGE range{0,SIZE_T(bytes)};void* ptr=nullptr;hr(read->Map(0,&range,&ptr),"GPU Map");size_t bad=first_mismatch(static_cast<const uint32_t*>(ptr),reference[k].data(),count);uint32_t got=bad<count?static_cast<uint32_t*>(ptr)[bad]:0;D3D12_RANGE noWrite{0,0};read->Unmap(0,&noWrite);if(bad<count)report_diff("GPU",bad*4,reference[k][bad],got);++batches;
         if(Clock::now()>=next){s.log("GPU HEARTBEAT dispatches="+std::to_string(batches)+" media fila+copia ms="+num(sum/batches));next=Clock::now()+seconds(5);}
-    }s.log("GPU PASS dispatches="+std::to_string(batches)+" resultados="+std::to_string(batches*count)+"; compute, nao rasterizacao completa");
+    }if(!batches)throw Inconclusive("GPU nao completou nenhum lote");s.log("GPU PASS dispatches="+std::to_string(batches)+" resultados="+std::to_string(batches*count)+"; compute, nao rasterizacao completa");
 }
 void combined(State& s,const Settings& cfg,Clock::time_point end){std::exception_ptr e;std::thread t([&]{try{cpu(s,cfg,end);}catch(...){e=std::current_exception();s.stop=true;}});std::exception_ptr g;try{gpu(s,end);}catch(...){g=std::current_exception();s.stop=true;}t.join();if(e){try{std::rethrow_exception(e);}catch(const Cancelled&){}catch(...){std::rethrow_exception(e);}}if(g){try{std::rethrow_exception(g);}catch(const Inconclusive&){s.stop=false;throw;}}if(e)std::rethrow_exception(e);check(s);}
+void transient(State& s,const Settings& cfg){
+    PulseGate gate;
+    const unsigned mode=cfg.pulseMode;
+    const bool useCpu=mode!=1, useGpu=mode!=0;
+    const unsigned workers=std::max(1u,std::min(32u,cfg.threads?cfg.threads:cfg.logical));
+    const auto workerEnd=Clock::now()+minutes(cfg.minutes)+minutes(3);
+    std::mutex em;std::exception_ptr error;
+    auto record=[&]{std::lock_guard<std::mutex> l(em);if(!error)error=std::current_exception();gate.finish();};
+    std::thread ct,gt;
+    try{
+        if(useCpu)ct=std::thread([&]{try{cpu(s,cfg,workerEnd,&gate);}catch(...){record();}});
+        if(useGpu)gt=std::thread([&]{try{gpu(s,workerEnd,&gate);}catch(...){record();}});
+        {
+            std::unique_lock<std::mutex> l(gate.m);
+            const auto limit=Clock::now()+seconds(120);
+            while(!gate.done&&!s.stop&&Clock::now()<limit&&((useCpu&&gate.readyCpu<workers)||(useGpu&&!gate.readyGpu)))gate.cv.wait_for(l,milliseconds(20));
+            if(!gate.done&&!s.stop&&((useCpu&&gate.readyCpu<workers)||(useGpu&&!gate.readyGpu)))throw Inconclusive("Timeout preparando carga pulsada");
+        }
+        const auto end=Clock::now()+minutes(cfg.minutes);
+        std::mt19937 rng(seed_now());std::uniform_int_distribution<unsigned> randomMs(50,5000);
+        uint64_t cycles=0;double maxDrain=0;unsigned overruns=0;
+        auto nextLog=Clock::now();
+        auto phase=[&](unsigned mask,unsigned ms)->bool{
+            const auto start=Clock::now(),until=start+milliseconds(ms);
+            std::unique_lock<std::mutex> l(gate.m);
+            if(gate.done||s.stop||start>=end)return false;
+            gate.mask=mask;gate.cv.notify_all();
+            while(!gate.done&&!s.stop&&Clock::now()<until&&Clock::now()<end)gate.cv.wait_for(l,milliseconds(2));
+            gate.mask=0;gate.cv.notify_all();
+            const auto drainStart=Clock::now();
+            while(gate.inFlight&&!gate.done&&!s.stop&&Clock::now()-drainStart<seconds(16))gate.cv.wait_for(l,milliseconds(2));
+            if(gate.inFlight&&!gate.done&&!s.stop)throw std::runtime_error("Timeout drenando carga");
+            double drain=duration<double,std::milli>(Clock::now()-drainStart).count();maxDrain=std::max(maxDrain,drain);if(drain>ms*0.2)++overruns;
+            return !gate.done&&!s.stop;
+        };
+        s.log("TRANSIENT START modo="+std::to_string(mode)+" high_ms="+std::to_string(cfg.pulseHigh)+" low_ms="+std::to_string(cfg.pulseLow)+" random="+std::to_string(cfg.pulseRandom)+"; tempos solicitados, nao corrente medida");
+        while(Clock::now()<end&&!s.stop){
+            unsigned hi=cfg.pulseRandom?randomMs(rng):cfg.pulseHigh,lo=cfg.pulseRandom?randomMs(rng):cfg.pulseLow;
+            bool report=Clock::now()>=nextLog;
+            if(report)s.log("TRANSIENT CHECKPOINT ciclo="+std::to_string(cycles)+" fase=HIGH hi_ms="+std::to_string(hi)+" lo_ms="+std::to_string(lo));
+            unsigned mask=mode==0?1:mode==1?2:mode==3?1:3;
+            if(!phase(mask,hi))break;
+            if(report)s.log("TRANSIENT CHECKPOINT ciclo="+std::to_string(cycles)+" fase="+(mode==3?std::string("GPU"):std::string("LOW")));
+            if(!phase(mode==3?2:0,lo))break;
+            ++cycles;if(report)nextLog=Clock::now()+seconds(2);
+        }
+        gate.finish();if(ct.joinable())ct.join();if(gt.joinable())gt.join();if(error)std::rethrow_exception(error);check(s);
+        if(!cycles)throw Inconclusive("Nenhum ciclo completo");
+        s.log("TRANSIENT ciclos="+std::to_string(cycles)+" max_drain_ms="+num(maxDrain)+" fases_com_atraso="+std::to_string(overruns)+"; checkpoints amostrados, nao identificam necessariamente a ultima borda");
+        if(overruns)throw Inconclusive("Tempos de drenagem excederam 20% da fase em pelo menos um ciclo; verifique a carga no osciloscopio");
+    }catch(...){gate.finish();if(ct.joinable())ct.join();if(gt.joinable())gt.join();throw;}
+}
 } // anonymous
 void State::log(const std::string& msg){std::lock_guard<std::mutex> lock(mutex);std::string line=utc()+" "+msg+"\r\n";screen+=line;if(screen.size()>16000)screen.erase(0,screen.size()-12000);Handle h(file(local+L"\\qa_log.txt",GENERIC_WRITE,OPEN_ALWAYS,FILE_FLAG_WRITE_THROUGH,FILE_SHARE_READ|FILE_SHARE_WRITE));if(!h){logError=true;return;}LARGE_INTEGER zero{};if(!SetFilePointerEx(h.h,zero,nullptr,FILE_END)){logError=true;return;}DWORD n=0;if(!WriteFile(h.h,line.data(),DWORD(line.size()),&n,nullptr)||n!=line.size()||!FlushFileBuffers(h.h))logError=true;}
 std::string State::snapshot(){std::lock_guard<std::mutex> lock(mutex);return screen;}
@@ -169,6 +241,7 @@ void run(State& s,std::string test,Settings cfg){
     try{s.log("SESSION START "+test+" minutos_por_etapa="+std::to_string(cfg.minutes)+" logical="+std::to_string(cfg.logical)+" gameMode="+(cfg.gameMode?"sim":"nao/nao confirmado")+" memory_limit_MiB="+std::to_string(cfg.memoryLimit/MiB));
         auto deadline=[&]{return Clock::now()+minutes(cfg.minutes);};
         auto stage=[&](auto task){check(s);try{task();}catch(const Inconclusive& e){if(test!="COMPLETO")throw;partial=true;s.log(std::string("ETAPA INCONCLUSIVA: ")+e.what());}};
+        if(test=="TRANSIENT")stage([&]{transient(s,cfg);});
         if(test=="SSD"||test=="COMPLETO")stage([&]{ssd(s,cfg);});
         if(test=="CPU"||test=="COMPLETO")stage([&]{cpu(s,cfg,deadline());});
         if(test=="RAM"||test=="COMPLETO")stage([&]{ram(s,cfg,deadline());});

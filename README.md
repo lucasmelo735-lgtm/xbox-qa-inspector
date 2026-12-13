@@ -1,4 +1,4 @@
-# UPStation Games | Xbox QA Inspector v0.1 BETA
+# UPStation Games | Xbox QA Inspector v0.2 BETA
 
 Projeto nativo C++ x64, UWP, Direct3D 12. Destinado a testes de bancada no Xbox Series X|S em Developer Mode. O pacote inclui o **codigo-fonte**, compilacao automatizada e instrucoes. **Nao inclui APPX ja compilado.** O SDK Windows/MSVC e um Xbox fisico sao necessarios para validar a compilacao, instalacao e carga real. A interface e o driver D3D12 ainda nao foram exercitados no console.
 
@@ -11,7 +11,7 @@ Para um console novo com apenas tres dias de uso e garantia ativa, a troca/garan
 1. Instale Visual Studio 2022 Community: https://visualstudio.microsoft.com/vs/community/ .
 2. No Visual Studio Installer, marque **Desenvolvimento para Plataforma Universal do Windows (UWP)** (ou desenvolvimento de aplicativos Windows com componentes UWP). Em componentes individuais, confirme **C++ Universal Windows Platform tools / C++ UWP tools**, MSVC v143 x64/x86, Windows SDK 10.0.22621.0 ou superior, e ferramentas MSBuild. O SDK deve incluir `fxc.exe`, `signtool.exe` e `Windows.winmd`.
 3. Extraia o ZIP para uma pasta local simples, por exemplo `C:\XboxQA`. Dê duplo clique em `COMPILAR.cmd`. Alternativa no PowerShell: `powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clean`. Isso limita o bypass da politica de execucao ao processo chamado; nao altera a politica global.
-4. Se a compilacao concluir, a pasta `dist` contera `Xbox_QA_Inspector_0.1_x64.appx`, `Dependencies` (se geradas pelo MSBuild), `UPStation_QA_Test.cer` e `SHA256.txt`. O script usa um certificado autoassinado de teste e nao instala certificados confiaveis no Windows.
+4. Se a compilacao concluir, a pasta `dist` contera `Xbox_QA_Inspector_0.2_x64.appx`, `Dependencies` (se geradas pelo MSBuild), `UPStation_QA_Test.cer` e `SHA256.txt`. O script usa um certificado autoassinado de teste e nao instala certificados confiaveis no Windows.
 5. Se falhar, copie o primeiro erro do MSBuild/FXC/SignTool e o log. Nao ignore falhas de compilacao. Nenhum APPX utilizavel e prometido antes dessa etapa. O projeto `XboxQA.vcxproj` tambem pode ser aberto diretamente no Visual Studio.
 
 ### Alternativa: GitHub Actions
@@ -71,3 +71,6 @@ Executado no ambiente Linux: teste unitario dos padroes deterministicos (incluin
 - Game Mode: https://learn.microsoft.com/en-us/windows/win32/api/expandedresources/nf-expandedresources-hasexpandedresources
 - E/S: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfile2
 - Flush: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers
+
+## v0.2: Power Transient
+CPU, GPU, CPU+GPU ou CPU/GPU alternadas; fases configuraveis 50 ms a 5 s ou aleatorias. Recursos permanecem inicializados; novos lotes sao bloqueados entre fases e operacoes em voo sao drenadas. Log amostrado a cada dois segundos, nao por borda; pode perder ultima transicao. Drenagem e scheduler afetam tempos reais. Nao mede corrente nem altera protecoes. Confirme amplitude e tempos com osciloscopio; um PASS nao exclui defeito de VRM. One S ainda nao validado fisicamente; teste primeiro em unidade propria. SSD separado continua disponivel; carga SSD pulsada ainda nao implementada. O modo aleatorio seleciona ambas as fases entre 50 e 5000 ms. O teste Completo permanece igual ao v0.1.

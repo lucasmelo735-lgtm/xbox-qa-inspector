@@ -15,6 +15,9 @@ namespace XboxQA {
         Windows::UI::Xaml::Controls::ComboBox^ workers_;
         Windows::UI::Xaml::Controls::ComboBox^ size_;
         Windows::UI::Xaml::Controls::ComboBox^ reads_;
+        Windows::UI::Xaml::Controls::ComboBox^ pulseMode_;
+        Windows::UI::Xaml::Controls::ComboBox^ pulseHigh_;
+        Windows::UI::Xaml::Controls::ComboBox^ pulseLow_;
         Windows::UI::Xaml::Controls::StackPanel^ actions_;
         Windows::UI::Xaml::Controls::Button^ stop_;
         Windows::UI::Xaml::DispatcherTimer^ timer_;
