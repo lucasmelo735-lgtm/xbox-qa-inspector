@@ -19,6 +19,12 @@ namespace XboxQA {
         Windows::UI::Xaml::Controls::ComboBox^ pulseHigh_;
         Windows::UI::Xaml::Controls::ComboBox^ pulseLow_;
         Windows::UI::Xaml::Controls::StackPanel^ actions_;
+        Windows::UI::Xaml::Controls::StackPanel^ home_, individual_, advanced_;
+        Windows::UI::Xaml::Controls::ComboBox^ profile_, highLevel_, lowLevel_, ramSize_;
+        Windows::UI::Xaml::Controls::TextBox^ monitorIp_, customHigh_, customLow_;
+        Windows::UI::Xaml::Controls::CheckBox^ detailed_;
+        Windows::UI::Xaml::Controls::TextBlock^ stage_;
+        void showPage(unsigned page);
         Windows::UI::Xaml::Controls::Button^ stop_;
         Windows::UI::Xaml::DispatcherTimer^ timer_;
         Windows::System::Display::DisplayRequest^ display_;
