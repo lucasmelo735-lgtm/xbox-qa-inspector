@@ -78,4 +78,4 @@ void App::tick(Object^,Object^){
     String^ text=from_utf8(state->snapshot());if(logs_->Text!=text){logs_->Text=text;scroll_->UpdateLayout();scroll_->ChangeView(nullptr,scroll_->ScrollableHeight,nullptr,true);}
 }
 void App::suspend(Object^,SuspendingEventArgs^){if(state->running){state->stop=true;state->log("AVISO: suspensao solicitada pelo sistema; teste interrompido");}}
-void App::visibility(Object^,VisibilityChangedEventArgs^ e){if(!e->Visible&&state->running){state->stop=true;state->log("AVISO: app perdeu visibilidade; teste interrompido");}}
+void App::visibility(Object^,Windows::UI::Core::VisibilityChangedEventArgs^ e){if(!e->Visible&&state->running){state->stop=true;state->log("AVISO: app perdeu visibilidade; teste interrompido");}}
