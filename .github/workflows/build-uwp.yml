@@ -1,0 +1,37 @@
+name: Build Xbox QA Inspector (x64)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'Xbox_QA_Inspector_v0.1_Fonte.zip'
+      - '.github/workflows/import-zip.yml'
+permissions:
+  contents: read
+jobs:
+  appx:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Visual Studio UWP C++ workload
+        shell: powershell
+        run: |
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $vs = & "$installer\vswhere.exe" -latest -products '*' -property installationPath
+          if (!$vs) { throw 'Visual Studio not found' }
+          $uwp = & "$installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.ComponentGroup.UWP.VC -property installationPath
+          if (!$uwp) {
+            $p = Start-Process -FilePath "$installer\setup.exe" -ArgumentList @('modify','--installPath',('"' + $vs + '"'),'--add','Microsoft.VisualStudio.Workload.Universal','--add','Microsoft.VisualStudio.ComponentGroup.UWP.VC','--includeRecommended','--quiet','--norestart') -Wait -PassThru
+            if ($p.ExitCode -notin @(0,3010)) { throw "VS Installer failed: $($p.ExitCode)" }
+          }
+      - name: Build and sign APPX
+        shell: powershell
+        run: |
+          .\build.ps1 -Clean
+      - name: Upload installer and dependencies
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xbox_QA_Inspector_x64
+          path: dist/
+          if-no-files-found: error
