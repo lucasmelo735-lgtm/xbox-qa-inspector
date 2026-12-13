@@ -25,6 +25,6 @@ namespace XboxQA {
         void start(Platform::String^ test);
         void tick(Platform::Object^ sender, Platform::Object^ args);
         void suspend(Platform::Object^ sender, Windows::ApplicationModel::SuspendingEventArgs^ args);
-        void visibility(Platform::Object^ sender,Windows::UI::Xaml::VisibilityChangedEventArgs^ args);
+        void visibility(Platform::Object^ sender,Windows::UI::Core::VisibilityChangedEventArgs^ args);
     };
 }
